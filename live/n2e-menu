@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Apps By Us LLC - Partition Swapper
+"""Text menu shown on the partition-converter live USB."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+TOOL = "/usr/local/bin/partitionswapper.py"
+STATE_LABEL = "N2ESTATE"
+STATE_MNT = "/mnt/n2e-state"
+BAR = "=" * 70
+
+
+def sh(cmd, **kw):
+    return subprocess.run(cmd, text=True, capture_output=True, **kw)
+
+
+def pause():
+    input("\nPress Enter to continue...")
+
+
+def clear():
+    os.system("clear")
+
+
+def state_dir():
+    """Return the state folder: the USB's own N2ESTATE partition if present."""
+    if os.path.ismount(STATE_MNT):
+        return os.path.join(STATE_MNT, "current")
+    dev = sh(["blkid", "-L", STATE_LABEL]).stdout.strip()
+    if dev:
+        os.makedirs(STATE_MNT, exist_ok=True)
+        sh(["fsck.ext4", "-p", dev])
+        if sh(["mount", dev, STATE_MNT]).returncode == 0:
+            return os.path.join(STATE_MNT, "current")
+    return None
+
+
+def load_state(sd):
+    try:
+        with open(os.path.join(sd, "state.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+SOURCES = ("ntfs", "ext2", "ext3", "ext4", "btrfs")
+TARGETS = [("exfat", "exFAT  - Windows/Mac/Linux, no file-size limit"),
+           ("ntfs", "NTFS   - Windows (Mac read-only)"),
+           ("fat32", "FAT32  - almost every device, max 4 GB per file"),
+           ("ext4", "ext4   - Linux"),
+           ("btrfs", "btrfs  - Linux, snapshots/checksums"),
+           ("xfs", "XFS    - Linux, big files")]
+MIN_GB = 25
+
+
+def partitions():
+    out = sh(["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,FSTYPE,LABEL,PKNAME,TYPE,MODEL,TRAN"]).stdout
+    res = []
+
+    def walk(nodes, disk=None):
+        for n in nodes:
+            if n["type"] == "disk":
+                disk = n
+            if n.get("fstype") in SOURCES and n["type"] == "part":
+                res.append((n, disk))
+            walk(n.get("children", []), disk)
+    walk(json.loads(out)["blockdevices"])
+    return res
+
+
+def usage(path, fstype):
+    mnt = "/mnt/n2e-peek"
+    os.makedirs(mnt, exist_ok=True)
+    cmd = ["ntfs-3g", "-o", "ro", path, mnt] if fstype == "ntfs" else ["mount", "-o", "ro", path, mnt]
+    if sh(cmd).returncode != 0:
+        return None
+    try:
+        v = os.statvfs(mnt)
+        return (v.f_blocks - v.f_bfree) * v.f_frsize, v.f_bavail * v.f_frsize
+    finally:
+        sh(["umount", mnt])
+
+
+def gb(n):
+    return f"{n / 1000**3:,.1f} GB"
+
+
+def start_new(sd):
+    st = load_state(sd)
+    if st.get("phase") and st["phase"] != "done":
+        print("\nA conversion is already in progress (round %s, phase %s)." % (st.get("round"), st["phase"]))
+        print("Use 'Resume' instead. Starting over now could destroy data.")
+        pause()
+        return
+    parts = partitions()
+    if not parts:
+        print("\nNo convertible partitions found (NTFS, ext2/3/4, btrfs). Is the drive plugged in?")
+        print("(exFAT, FAT32 and XFS can't be converted FROM - they can't be shrunk.)")
+        pause()
+        return
+    print("\nPartitions that can be converted:\n")
+    rows = []
+    for i, (p, d) in enumerate(parts, 1):
+        u = usage(p["path"], p["fstype"])
+        us = f"used {gb(u[0])}, free {gb(u[1])}" if u else "can't read (hibernated? run chkdsk in Windows)"
+        model = (d.get("model") or "").strip() if d else ""
+        print(f"  {i}) {p['path']:<14} {p['fstype']:<6} {gb(p['size']):>12}  '{p.get('label') or ''}'  "
+              f"{us}\n       on disk /dev/{p['pkname']}  {model} {d.get('tran') or '' if d else ''}")
+        rows.append((p, u))
+    choice = input("\nNumber of the partition to convert (Enter = cancel): ").strip()
+    if not choice.isdigit() or not 1 <= int(choice) <= len(rows):
+        return
+    p, u = rows[int(choice) - 1]
+    if not u:
+        print("\nThat partition can't be read. If it's Windows NTFS: disable Fast Startup and shut down fully.")
+        pause()
+        return
+    if u[1] < MIN_GB * 1000**3:
+        print(f"\nThat partition has only {gb(u[1])} free. At least {MIN_GB} GB free is required.")
+        print("Move some files off it (and empty the Recycle Bin / trash), then try again.")
+        pause()
+        return
+    same = {"ntfs": "ntfs", "ext4": "ext4", "btrfs": "btrfs"}.get(p["fstype"])
+    opts = [t for t in TARGETS if t[0] != same]
+    if p["fstype"] == "ntfs":
+        opts.insert(0, ("ps5", "NTFS -> PS5 (exFAT) - videos, music, backups for a PS5 (not games)"))
+    print("\nConvert to:")
+    for i, (k, desc) in enumerate(opts, 1):
+        print(f"  {i}) {desc}")
+    c = input("Choose (Enter = cancel): ").strip()
+    if not c.isdigit() or not 1 <= int(c) <= len(opts):
+        return
+    tgt = opts[int(c) - 1][0]
+    maxgb = max(MIN_GB, int(u[1] / 1000**3) - 1)
+    print(f"\nWorking space per pass: {MIN_GB}..{maxgb} GB. More = fewer passes = faster.")
+    for g in sorted({MIN_GB, maxgb // 4, maxgb // 2, maxgb}):
+        if g >= MIN_GB:
+            n = max(1, -(-u[0] // (g * 1000**3)))
+            print(f"   {g:>6} GB  -> about {n} pass{'es' if n != 1 else ''}")
+    w = input(f"GB to use [{maxgb}]: ").strip()
+    try:
+        w = float(w) if w else maxgb
+    except ValueError:
+        return
+    if w < MIN_GB:
+        print(f"Minimum is {MIN_GB} GB."); pause(); return
+    num = open(f"/sys/class/block/{os.path.basename(p['path'])}/partition").read().strip()
+    default_label = "PS5" if tgt == "ps5" else (p.get("label") or "DATA")
+    label = input(f"New volume name [{default_label}]: ").strip() or default_label
+    if os.path.exists(sd):
+        os.rename(sd, sd.rstrip("/") + time.strftime("-old-%Y%m%d-%H%M%S"))
+    os.makedirs(sd, exist_ok=True)
+    print(f"\n{BAR}\nStarting. Leave the computer ON and plugged in until it says DONE.\n"
+          f"If it is interrupted, boot this USB again and choose Resume.\n{BAR}\n")
+    cmd = [sys.executable, TOOL, "start", f"/dev/{p['pkname']}", num, "--to", tgt,
+           "--state-dir", sd, "--label", label]
+    if w < maxgb:
+        cmd += ["--chunk-gb", str(w)]
+    subprocess.call(cmd)
+    pause()
+
+
+def check(health):
+    rows = []
+    out = sh(["lsblk", "-J", "-o", "NAME,PATH,SIZE,FSTYPE,LABEL,PKNAME,TYPE"]).stdout
+    for d in json.loads(out)["blockdevices"]:
+        for p in d.get("children", []) or []:
+            if p["type"] == "part" and p.get("fstype") not in (None, "iso9660") \
+                    and p.get("label") != STATE_LABEL:
+                rows.append(p)
+    if not rows:
+        print("\nNo partitions found."); pause(); return
+    print()
+    for i, p in enumerate(rows, 1):
+        print(f"  {i}) {p['path']:<14} {p.get('fstype') or '':<7} {p['size']:>8}  '{p.get('label') or ''}'")
+    c = input("\nWhich partition (Enter = cancel): ").strip()
+    if not c.isdigit() or not 1 <= int(c) <= len(rows):
+        return
+    p = rows[int(c) - 1]
+    num = open(f"/sys/class/block/{os.path.basename(p['path'])}/partition").read().strip()
+    if health:
+        subprocess.call([sys.executable, TOOL, "health", "/dev/" + p["pkname"], num])
+    else:
+        print("\nThis reads every block of the partition and the free space after it.")
+        print("Nothing is changed. It is slow (about 1.5-3 hours per TB). Ctrl+C stops it.")
+        if input("Start? [y/N]: ").strip().lower() == "y":
+            subprocess.call([sys.executable, TOOL, "blockcheck", "/dev/" + p["pkname"], num])
+    pause()
+
+
+def resume(sd):
+    st = load_state(sd)
+    if not st.get("phase") or st["phase"] == "done":
+        print("\nNothing to resume.")
+        pause()
+        return
+    print(f"\nResuming conversion of {st['disk']} (round {st['round']}, phase {st['phase']})")
+    subprocess.call([sys.executable, TOOL, "resume", "--state-dir", sd])
+    pause()
+
+
+def show_log(sd):
+    lf = os.path.join(sd, "partitionswapper.log")
+    if os.path.exists(lf):
+        subprocess.call(["less", "+G", lf])
+    else:
+        print("\nNo log yet.")
+        pause()
+
+
+def main():
+    sh(["dmesg", "-n", "3"])   # keep harmless kernel warnings off the screen
+    while True:
+        clear()
+        sd = state_dir()
+        print(BAR)
+        print("   Partition Swapper (in place)            (Apps By Us live USB)")
+        print(BAR)
+        print("  BACK UP your data first. Requires at least 25 GB free on the drive.\n")
+        if sd is None:
+            print("  WARNING: the USB's N2ESTATE partition was not found. Progress will be")
+            print("  kept in RAM only - a reboot or power cut mid-way can NOT be resumed.\n")
+            sd = "/tmp/n2e-state/current"
+        st = load_state(sd)
+        if st.get("phase") and st["phase"] != "done":
+            print(f"  >> Unfinished conversion found: {st['disk']} round {st['round']}, "
+                  f"phase '{st['phase']}'. Choose 2 to resume.\n")
+        elif st.get("phase") == "done":
+            print(f"  Last conversion ({st['disk']}) finished successfully.\n")
+        print("  1) Start a new conversion")
+        print("  2) Resume an interrupted conversion")
+        print("  3) Drive health check (read-only)")
+        print("  4) Bad-block scan (read-only, slow)")
+        print("  5) View progress log")
+        print("  6) List disks")
+        print("  7) Command shell")
+        print("  8) Reboot")
+        print("  9) Power off")
+        c = input("\nChoose 1-9: ").strip()
+        try:
+            if c == "1":
+                start_new(sd)
+            elif c == "2":
+                resume(sd)
+            elif c in ("3", "4"):
+                check(c == "3")
+            elif c == "5":
+                show_log(sd)
+            elif c == "6":
+                subprocess.call(["lsblk", "-o", "NAME,SIZE,FSTYPE,LABEL,MODEL,TRAN,MOUNTPOINTS"])
+                pause()
+            elif c == "7":
+                print("Type 'exit' to return to the menu.")
+                subprocess.call(["bash", "-l"], env=dict(os.environ, N2E_NOMENU="1"))
+            elif c == "8":
+                sh(["sync"]); sh(["umount", STATE_MNT]); os.system("systemctl reboot")
+            elif c == "9":
+                sh(["sync"]); sh(["umount", STATE_MNT]); os.system("systemctl poweroff")
+        except KeyboardInterrupt:
+            print("\n(cancelled)")
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()

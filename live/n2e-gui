@@ -1,0 +1,1012 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Apps By Us LLC - Partition Swapper
+"""Partition Swapper - graphical front end for partitionswapper.py (live USB)."""
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import ttk
+
+TOOL = "/usr/local/bin/partitionswapper.py"
+STATE_LABEL = "N2ESTATE"
+STATE_MNT = "/mnt/n2e-state"
+MIN_GB = 25
+GB = 1000 ** 3
+
+# ---------------------------------------------------------------- look & feel
+BG, CARD, BORDER = "#f4f5f7", "#ffffff", "#e3e6ea"
+TEXT, MUTED, FAINT = "#1f2937", "#6b7280", "#9ca3af"
+ACCENT, ACCENT_HI, ACCENT_LT = "#2563eb", "#1d4ed8", "#eaf1fe"
+HEADER, HEADER_MUTED = "#111827", "#9ca3af"
+OK_FG, BAD_FG = "#15803d", "#b91c1c"
+WARN_BG, WARN_FG, WARN_BD = "#fff8eb", "#8a4b08", "#f5d48f"
+
+SOURCES = {"ntfs": "NTFS", "ext2": "ext2", "ext3": "ext3", "ext4": "ext4", "btrfs": "btrfs"}
+NOT_SOURCE = {"exfat": "exFAT can't be shrunk, so it can't be converted from",
+              "vfat": "FAT32 can't be shrunk safely, so it can't be converted from",
+              "xfs": "XFS can't be shrunk, so it can't be converted from"}
+TARGETS = [  # key, name, short description (2 short lines)
+    ("exfat", "exFAT", "All computers\nNo size limit"),
+    ("ntfs", "NTFS", "Windows\nMac: read-only"),
+    ("fat32", "FAT32", "Any device\n4 GB file limit"),
+    ("ext4", "ext4", "Linux\nMost common"),
+    ("btrfs", "btrfs", "Linux\nSnapshots"),
+    ("xfs", "XFS", "Linux\nHuge files"),
+]
+PHASES = {"shrink": "Shrinking the old format", "move": "Sliding old data to the end of the disk",
+          "grow": "Growing the new format", "copy": "Moving files", "finish": "Finishing up"}
+
+
+def sh(cmd):
+    return subprocess.run(cmd, text=True, capture_output=True)
+
+
+def human_bytes(n):
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or u == "TB":
+            return f"{n:,.0f} {u}" if u in ("B", "KB") else f"{n:,.1f} {u}"
+        n /= 1000
+
+
+def gbs(n):
+    return f"{n / GB:,.0f} GB" if n >= 100 * GB else f"{n / GB:,.1f} GB"
+
+
+def state_dir():
+    if not os.path.ismount(STATE_MNT):
+        dev = sh(["blkid", "-L", STATE_LABEL]).stdout.strip()
+        if dev:
+            os.makedirs(STATE_MNT, exist_ok=True)
+            sh(["fsck.ext4", "-p", dev])
+            sh(["mount", dev, STATE_MNT])
+    if os.path.ismount(STATE_MNT):
+        return os.path.join(STATE_MNT, "current"), True
+    return "/tmp/n2e-state/current", False
+
+
+def load_state(sd):
+    try:
+        with open(os.path.join(sd, "state.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def peek_usage(path, fstype):
+    mnt = "/mnt/pc-peek"
+    os.makedirs(mnt, exist_ok=True)
+    cmd = ["ntfs-3g", "-o", "ro", path, mnt] if fstype == "ntfs" else ["mount", "-o", "ro", path, mnt]
+    if sh(cmd).returncode != 0:
+        return None, None
+    try:
+        v = os.statvfs(mnt)
+        return (v.f_blocks - v.f_bfree) * v.f_frsize, v.f_bavail * v.f_frsize
+    finally:
+        sh(["umount", mnt])
+
+
+def scan_partitions():
+    out = sh(["lsblk", "-J", "-b", "-o",
+              "NAME,PATH,SIZE,FSTYPE,LABEL,PKNAME,TYPE,MODEL,TRAN,MOUNTPOINTS"]).stdout
+    live_disks, found = set(), []
+
+    def walk(nodes, disk=None):
+        for n in nodes:
+            if n["type"] == "disk":
+                disk = n
+            if n["type"] == "part":
+                if n.get("fstype") == "iso9660" or n.get("label") == STATE_LABEL:
+                    live_disks.add(n.get("pkname"))
+                found.append((n, disk))
+            walk(n.get("children", []), disk)
+    walk(json.loads(out)["blockdevices"])
+    rows = []
+    for p, d in found:
+        if p.get("pkname") in live_disks or not p.get("fstype"):
+            continue
+        fs = p["fstype"]
+        used = free = None
+        if fs in SOURCES:
+            used, free = peek_usage(p["path"], fs)
+        rows.append(dict(path=p["path"], size=p["size"], fstype=fs, label=p.get("label") or "",
+                         disk="/dev/" + p["pkname"], model=((d or {}).get("model") or "").strip(),
+                         tran=((d or {}).get("tran") or "").upper(), used=used, free=free,
+                         mounted=any(p.get("mountpoints") or [])))
+    return rows
+
+
+# --------------------------------------------------------------- small widgets
+class Btn(tk.Label):
+    """Flat button with hover and disabled states."""
+    KINDS = {"primary": (ACCENT, "#ffffff", ACCENT_HI, "#c7d2fe", "#ffffff"),
+             "secondary": (CARD, TEXT, "#f3f4f6", CARD, FAINT),
+             "ghost": (HEADER, "#e5e7eb", "#1f2937", HEADER, "#6b7280"),
+             "danger": ("#dc2626", "#ffffff", "#b91c1c", "#fecaca", "#ffffff")}
+
+    def __init__(self, parent, text, command, kind="secondary", font=None, padx=18, pady=9):
+        bg, fg, hov, dbg, dfg = self.KINDS[kind]
+        border = BORDER if kind == "secondary" else bg
+        super().__init__(parent, text=text, bg=bg, fg=fg, font=font, padx=padx, pady=pady,
+                         cursor="hand2", highlightthickness=1 if kind == "secondary" else 0,
+                         highlightbackground=border)
+        self.colors = (bg, fg, hov, dbg, dfg)
+        self.command, self.enabled = command, True
+        self.bind("<Enter>", lambda e: self.enabled and self.config(bg=hov))
+        self.bind("<Leave>", lambda e: self.config(bg=bg if self.enabled else dbg))
+        self.bind("<Button-1>", lambda e: self.enabled and self.command())
+
+    def set_enabled(self, on):
+        bg, fg, hov, dbg, dfg = self.colors
+        self.enabled = on
+        self.config(bg=bg if on else dbg, fg=fg if on else dfg, cursor="hand2" if on else "arrow")
+
+
+class Tile(tk.Frame):
+    """Selectable format tile (name + description)."""
+
+    def __init__(self, parent, key, name, desc, on_pick, fonts):
+        super().__init__(parent, bg=CARD, highlightthickness=2, highlightbackground=BORDER,
+                         cursor="hand2", padx=12, pady=6)
+        self.key, self.on_pick, self.enabled = key, on_pick, True
+        self.l1 = tk.Label(self, text=name, bg=CARD, fg=TEXT, font=fonts["h3"], anchor="w")
+        self.l2 = tk.Label(self, text=desc, bg=CARD, fg=MUTED, font=fonts["small"], anchor="w",
+                           justify="left")
+        self.l1.pack(fill="x")
+        self.l2.pack(fill="x")
+        for w in (self, self.l1, self.l2):
+            w.bind("<Button-1>", lambda e: self.enabled and self.on_pick(self.key))
+
+    def set_state(self, selected, enabled):
+        self.enabled = enabled
+        bg = ACCENT_LT if selected else CARD
+        self.config(bg=bg, highlightbackground=ACCENT if selected else BORDER,
+                    cursor="hand2" if enabled else "arrow")
+        self.l1.config(bg=bg, fg=TEXT if enabled else FAINT)
+        self.l2.config(bg=bg, fg=MUTED if enabled else FAINT)
+
+
+class Dialog(tk.Toplevel):
+    """Clean modal dialog: message, optional typed confirmation, buttons."""
+
+    def __init__(self, app, title, message, buttons, expect=None, icon=None, rows=None):
+        super().__init__(app)
+        self.app, self.result, self.expect = app, None, expect
+        self.title(title)
+        self.configure(bg=CARD)
+        self.transient(app)
+        self.resizable(False, False)
+        f = app.fonts
+        body = tk.Frame(self, bg=CARD, padx=28, pady=24)
+        body.pack(fill="both", expand=True)
+        head = tk.Frame(body, bg=CARD)
+        head.pack(fill="x")
+        if icon:
+            sym, col = icon
+            tk.Label(head, text=sym, bg=CARD, fg=col, font=f["big"]).pack(side="left", padx=(0, 12))
+        tk.Label(head, text=title, bg=CARD, fg=TEXT, font=f["h2"]).pack(side="left")
+        tk.Label(body, text=message, bg=CARD, fg=TEXT, font=f["base"], justify="left",
+                 wraplength=560).pack(anchor="w", pady=(14, 4))
+        if rows:
+            box = tk.Frame(body, bg="#f9fafb", highlightthickness=1, highlightbackground=BORDER,
+                           padx=12, pady=8)
+            box.pack(fill="x", pady=(8, 0))
+            for sym, col, text in rows:
+                r = tk.Frame(box, bg="#f9fafb")
+                r.pack(fill="x", pady=2)
+                tk.Label(r, text=sym, bg="#f9fafb", fg=col, font=f["h3"], width=2).pack(side="left",
+                                                                                     anchor="n")
+                tk.Label(r, text=text, bg="#f9fafb", fg=TEXT, font=f["small"], justify="left",
+                         wraplength=500, anchor="w").pack(side="left", fill="x")
+        self.entry = None
+        if expect:
+            tk.Label(body, text=f"Type  {expect}  to confirm", bg=CARD, fg=MUTED,
+                     font=f["small"]).pack(anchor="w", pady=(10, 4))
+            self.var = tk.StringVar()
+            self.entry = ttk.Entry(body, textvariable=self.var, style="Clean.TEntry",
+                                   font=f["mono"], width=40)
+            self.entry.pack(fill="x")
+            self.var.trace_add("write", lambda *a: self.check())
+        row = tk.Frame(body, bg=CARD)
+        row.pack(fill="x", pady=(22, 0))
+        self.btns = []
+        for text, val, kind in reversed(buttons):
+            b = Btn(row, text, lambda v=val: self.done(v), kind, font=f["btn"])
+            b.pack(side="right", padx=(8, 0))
+            self.btns.append((b, val))
+        self.protocol("WM_DELETE_WINDOW", lambda: self.done(None))
+        self.bind("<Escape>", lambda e: self.done(None))
+        self.bind("<Return>", lambda e: self.enter())
+        self.check()
+        self.update_idletasks()
+        x = app.winfo_rootx() + (app.winfo_width() - self.winfo_reqwidth()) // 2
+        y = app.winfo_rooty() + (app.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.grab_set()
+        (self.entry or self).focus_set()
+        self.wait_window()
+
+    def check(self):
+        if self.expect:
+            ok = self.var.get().strip() == self.expect
+            for b, v in self.btns:
+                if v is True:
+                    b.set_enabled(ok)
+
+    def enter(self):
+        for b, v in self.btns:
+            if v is True and b.enabled:
+                self.done(True)
+                return
+        if not self.expect:
+            self.done(self.btns[0][1] if len(self.btns) == 1 else None)
+
+    def done(self, v):
+        self.result = v
+        self.grab_release()
+        self.destroy()
+
+
+# ------------------------------------------------------------------------ app
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Partition Swapper")
+        self.geometry("1240x760")
+        self.minsize(1100, 680)
+        try:
+            self.attributes("-zoomed", True)
+        except tk.TclError:
+            pass
+        self.configure(bg=BG)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.proc, self.outq, self.linebuf, self.t0 = None, queue.Queue(), "", None
+        self.rows, self.target, self.tiles = [], None, {}
+        self.ps5 = False
+        self.confirm_name = None
+        self.job = None              # "convert" | "health" | "blocks"
+        self.chain = []              # pending steps: ("health"|"blocks"|"convert", args)
+        self.chk_health = tk.BooleanVar(value=True)
+        self.chk_blocks = tk.BooleanVar(value=False)
+        self.sd, self.sd_persistent = state_dir()
+        self.setup_fonts_and_styles()
+        self.build()
+        self.update_buttons()
+        self.after(300, self.refresh)
+        self.after(150, self.poll)
+        self.after(1000, self.tick)
+
+    # ------------------------------------------------------------ styling
+    def setup_fonts_and_styles(self):
+        fam = "Inter" if "Inter" in tkfont.families() else "DejaVu Sans"
+        mono = "DejaVu Sans Mono"
+        self.fonts = dict(base=(fam, 11), small=(fam, 10), h3=(fam, 12, "bold"),
+                          h2=(fam, 13, "bold"), title=(fam, 17, "bold"), big=(fam, 22, "bold"),
+                          btn=(fam, 11, "bold"), mono=(mono, 10), log=(mono, 9))
+        st = ttk.Style(self)
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        st.configure(".", font=self.fonts["base"], background=CARD, foreground=TEXT)
+        st.configure("Clean.Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT,
+                     rowheight=34, borderwidth=0, font=self.fonts["base"])
+        st.layout("Clean.Treeview", [("Clean.Treeview.treearea", {"sticky": "nswe"})])
+        st.map("Clean.Treeview", background=[("selected", ACCENT_LT)],
+               foreground=[("selected", TEXT)])
+        st.configure("Clean.Treeview.Heading", background="#f9fafb", foreground=MUTED,
+                     font=(self.fonts["small"][0], 10, "bold"), relief="flat", borderwidth=0,
+                     padding=(8, 6))
+        st.map("Clean.Treeview.Heading", background=[("active", "#f3f4f6")])
+        st.configure("Clean.Horizontal.TScale", troughcolor="#e5e7eb", background=ACCENT,
+                     lightcolor=ACCENT, darkcolor=ACCENT, bordercolor="#e5e7eb", gripcount=0,
+                     sliderlength=22, sliderthickness=22)
+        st.configure("Clean.Horizontal.TProgressbar", troughcolor="#e5e7eb", background=ACCENT,
+                     lightcolor=ACCENT, darkcolor=ACCENT, bordercolor="#e5e7eb", thickness=12)
+        st.configure("Done.Horizontal.TProgressbar", troughcolor="#e5e7eb", background="#16a34a",
+                     lightcolor="#16a34a", darkcolor="#16a34a", bordercolor="#e5e7eb", thickness=12)
+        st.configure("Clean.TEntry", fieldbackground=CARD, bordercolor=BORDER, lightcolor=BORDER,
+                     darkcolor=BORDER, padding=7)
+        st.map("Clean.TEntry", bordercolor=[("focus", ACCENT)], lightcolor=[("focus", ACCENT)])
+        st.configure("Clean.Vertical.TScrollbar", background="#e5e7eb", troughcolor="#1f2430",
+                     bordercolor="#1f2430", arrowcolor=MUTED, gripcount=0)
+
+    def card(self, parent, step, title, right=None):
+        outer = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        head = tk.Frame(outer, bg=CARD, padx=18, pady=11)
+        head.pack(fill="x")
+        if step:
+            c = tk.Canvas(head, width=26, height=26, bg=CARD, highlightthickness=0)
+            c.create_oval(1, 1, 25, 25, fill=ACCENT, outline=ACCENT)
+            c.create_text(13, 13, text=str(step), fill="white", font=self.fonts["btn"])
+            c.pack(side="left", padx=(0, 10))
+        tk.Label(head, text=title, bg=CARD, fg=TEXT, font=self.fonts["h2"]).pack(side="left")
+        if right:
+            right(head).pack(side="right")
+        body = tk.Frame(outer, bg=CARD, padx=18)
+        body.pack(fill="both", expand=True, pady=(0, 14))
+        return outer, body
+
+    # ------------------------------------------------------------ layout
+    def build(self):
+        f = self.fonts
+        # header bar
+        hdr = tk.Frame(self, bg=HEADER, padx=24, pady=14)
+        hdr.pack(fill="x")
+        try:
+            self.logo = tk.PhotoImage(file="/usr/share/partition-swapper/icon-44.png")
+            self.logo_small = tk.PhotoImage(file="/usr/share/partition-swapper/icon-128.png")
+            self.iconphoto(True, self.logo_small)
+            tk.Label(hdr, image=self.logo, bg=HEADER).pack(side="left", padx=(0, 14))
+        except tk.TclError:
+            pass
+        t = tk.Frame(hdr, bg=HEADER)
+        t.pack(side="left")
+        tk.Label(t, text="Partition Swapper", bg=HEADER, fg="white", font=f["title"]).pack(anchor="w")
+        tk.Label(t, text="Change a drive's format in place, without losing files",
+                 bg=HEADER, fg=HEADER_MUTED, font=f["small"]).pack(anchor="w")
+        Btn(hdr, "Power off", self.poweroff, "ghost", font=f["base"], padx=14, pady=6).pack(side="right")
+        Btn(hdr, "Restart", self.reboot, "ghost", font=f["base"], padx=14, pady=6).pack(side="right", padx=6)
+
+        main = tk.Frame(self, bg=BG, padx=24, pady=12)
+        main.pack(fill="both", expand=True)
+        main.columnconfigure(0, weight=3, uniform="c")
+        main.columnconfigure(1, weight=2, uniform="c")
+        main.rowconfigure(2, weight=1)
+
+        # notice banner
+        warn = tk.Frame(main, bg=WARN_BG, highlightthickness=1, highlightbackground=WARN_BD,
+                        padx=14, pady=6)
+        warn.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        msg = ("Back up important files first.  Files are copied and verified before anything is "
+               "deleted, and an interrupted conversion can be resumed.  Needs at least 25 GB free.")
+        if not self.sd_persistent:
+            msg = ("The USB's progress partition (N2ESTATE) wasn't found: progress is kept in memory "
+                   "only and can't be resumed after a reboot.")
+        tk.Label(warn, text="⚠", bg=WARN_BG, fg=WARN_FG, font=f["h2"]).pack(side="left", padx=(0, 8))
+        tk.Label(warn, text=msg, bg=WARN_BG, fg=WARN_FG, font=f["small"], justify="left",
+                 wraplength=1100).pack(side="left", fill="x")
+
+        # 1. drive
+        def refresh_link(parent):
+            l = tk.Label(parent, text="↻  Refresh", bg=CARD, fg=ACCENT, font=f["small"], cursor="hand2")
+            l.bind("<Button-1>", lambda e: self.refresh())
+            return l
+        c1, b1 = self.card(main, 1, "Choose a partition", refresh_link)
+        c1.grid(row=1, column=0, sticky="nsew", padx=(0, 14))
+        cols = ("part", "type", "size", "label", "free", "disk")
+        tv_wrap = tk.Frame(b1, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        tv_wrap.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tv_wrap, columns=cols, show="headings", height=4,
+                                 selectmode="browse", style="Clean.Treeview")
+        for c, t_, w, a in zip(cols, ("PARTITION", "FORMAT", "SIZE", "NAME", "FREE", "DRIVE"),
+                               (100, 82, 92, 112, 80, 200), ("w", "w", "e", "w", "e", "w")):
+            self.tree.heading(c, text=t_, anchor=a)
+            self.tree.column(c, width=w, anchor=a, stretch=(c == "disk"))
+        self.tree.tag_configure("bad", foreground=FAINT)
+        self.tree.tag_configure("odd", background="#fbfbfc")
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        foot = tk.Frame(b1, bg=CARD)
+        foot.pack(fill="x", pady=(8, 0))
+        self.sel_info = tk.Label(foot, text="", bg=CARD, fg=MUTED, font=f["small"], anchor="w")
+        self.sel_info.pack(side="left", fill="x", expand=True)
+        self.link_blocks = self.link(foot, "Bad-block scan", lambda: self.run_check("blocks"))
+        self.link_blocks.pack(side="right")
+        tk.Label(foot, text="  ·  ", bg=CARD, fg=FAINT, font=f["small"]).pack(side="right")
+        self.link_health = self.link(foot, "Health check", lambda: self.run_check("health"))
+        self.link_health.pack(side="right")
+
+        # 2. format + working space
+        def ps5chip(parent):
+            self.ps5_btn = tk.Label(parent, text="NTFS → PS5 (exFAT)", bg=ACCENT_LT, fg=ACCENT,
+                                    font=f["btn"], padx=12, pady=4, cursor="hand2")
+            self.ps5_btn.bind("<Button-1>", lambda e: self.pick_ps5())
+            return self.ps5_btn
+        c2, b2 = self.card(main, 2, "New format", ps5chip)
+        c2.grid(row=1, column=1, sticky="nsew")
+        grid = tk.Frame(b2, bg=CARD)
+        grid.pack(fill="x")
+        for i, (k, n, d) in enumerate(TARGETS):
+            tile = Tile(grid, k, n, d, self.pick_target, f)
+            tile.grid(row=i // 3, column=i % 3, sticky="nsew", padx=4, pady=4)
+            self.tiles[k] = tile
+        for i in range(3):
+            grid.columnconfigure(i, weight=1, uniform="t")
+        nm = tk.Frame(b2, bg=CARD)
+        nm.pack(fill="x", pady=(10, 0))
+        tk.Label(nm, text="Name", bg=CARD, fg=MUTED, font=f["small"]).pack(side="left", padx=(4, 10))
+        self.label_var = tk.StringVar(value="DATA")
+        ttk.Entry(nm, textvariable=self.label_var, style="Clean.TEntry").pack(side="left", fill="x",
+                                                                              expand=True, padx=(0, 4))
+        ws = tk.Frame(b2, bg=CARD)
+        ws.pack(fill="x", pady=(10, 0))
+        top = tk.Frame(ws, bg=CARD)
+        top.pack(fill="x", padx=4)
+        tk.Label(top, text="Working space per pass", bg=CARD, fg=MUTED, font=f["small"]).pack(side="left")
+        self.chunk_lbl = tk.Label(top, text="", bg=CARD, fg=TEXT, font=f["h3"])
+        self.chunk_lbl.pack(side="right")
+        self.chunk_var = tk.DoubleVar(value=MIN_GB)
+        self.scale = ttk.Scale(ws, from_=MIN_GB, to=MIN_GB + 1, variable=self.chunk_var,
+                               style="Clean.Horizontal.TScale", command=lambda v: self.on_chunk())
+        self.scale.pack(fill="x", padx=4, pady=(6, 2))
+        self.passes_lbl = tk.Label(ws, text="Larger is faster — the maximum is quickest.",
+                                   bg=CARD, fg=MUTED, font=f["small"], anchor="w")
+        self.passes_lbl.pack(fill="x", padx=4)
+
+        # 3. convert + progress
+        def prechecks(parent):
+            fr = tk.Frame(parent, bg=CARD)
+            tk.Label(fr, text="Before converting:", bg=CARD, fg=MUTED, font=f["small"]).pack(side="left")
+            for var, text in ((self.chk_health, "Health check"),
+                              (self.chk_blocks, "Bad-block scan (slow)")):
+                tk.Checkbutton(fr, text=text, variable=var, bg=CARD, fg=TEXT, font=f["small"],
+                               activebackground=CARD, highlightthickness=0, bd=0,
+                               selectcolor=CARD).pack(side="left", padx=(10, 0))
+            return fr
+        c3, b3 = self.card(main, 3, "Convert", prechecks)
+        c3.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
+        acts = tk.Frame(b3, bg=CARD)
+        acts.pack(fill="x")
+        self.btn_start = Btn(acts, "Start conversion", self.start, "primary", font=f["btn"])
+        self.btn_start.pack(side="left")
+        self.btn_resume = Btn(acts, "Resume", self.resume, "secondary", font=f["btn"])
+        self.btn_resume.pack(side="left", padx=8)
+        self.btn_open = Btn(acts, "Open converted drive", self.open_drive, "secondary", font=f["btn"])
+        self.btn_open.pack(side="left")
+        self.btn_stop = Btn(acts, "Stop check", self.stop_check, "secondary", font=f["btn"])
+        self.details_lbl = tk.Label(acts, text="Show details ▾", bg=CARD, fg=ACCENT,
+                                    font=f["small"], cursor="hand2")
+        self.details_lbl.pack(side="right")
+        self.details_lbl.bind("<Button-1>", lambda e: self.toggle_details())
+
+        st = tk.Frame(b3, bg=CARD)
+        st.pack(fill="x", pady=(12, 0))
+        left = tk.Frame(st, bg=CARD)
+        left.pack(side="left", fill="x", expand=True)
+        self.status = tk.Label(left, text="Ready", bg=CARD, fg=TEXT, font=f["h2"], anchor="w")
+        self.status.pack(fill="x")
+        self.substatus = tk.Label(left, text="Choose a partition and a new format, then click "
+                                              "Start conversion.", bg=CARD, fg=MUTED,
+                                  font=f["small"], anchor="w")
+        self.substatus.pack(fill="x")
+        self.pct = tk.Label(st, text="", bg=CARD, fg=TEXT, font=f["big"])
+        self.pct.pack(side="right")
+        self.pbar = ttk.Progressbar(b3, maximum=100, style="Clean.Horizontal.TProgressbar")
+        self.pbar.pack(fill="x", pady=(10, 4))
+        self.meta = tk.Label(b3, text="", bg=CARD, fg=FAINT, font=f["small"], anchor="w")
+        self.meta.pack(fill="x")
+
+        self.logbuf = []          # full converter output (shown in the details window)
+        self.logwin = None
+
+    def link(self, parent, text, cmd):
+        l = tk.Label(parent, text=text, bg=CARD, fg=ACCENT, font=self.fonts["small"], cursor="hand2")
+        l.bind("<Button-1>", lambda e: cmd())
+        return l
+
+    def toggle_details(self, force_open=False):
+        if self.logwin and self.logwin.winfo_exists():
+            if force_open:
+                self.logwin.lift()
+                return
+            self.logwin.destroy()
+            self.logwin = None
+            self.details_lbl.config(text="Show details ▾")
+            return
+        w = self.logwin = tk.Toplevel(self)
+        w.title("Partition Swapper - details")
+        w.geometry("900x420")
+        w.configure(bg="#1f2430")
+        self.logtext = tk.Text(w, font=self.fonts["log"], bg="#1f2430", fg="#d1d5db",
+                               insertbackground="#d1d5db", relief="flat", padx=12, pady=10,
+                               wrap="none", highlightthickness=0)
+        sb = ttk.Scrollbar(w, command=self.logtext.yview, style="Clean.Vertical.TScrollbar")
+        self.logtext.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.logtext.pack(fill="both", expand=True)
+        self.logtext.insert("end", "".join(self.logbuf))
+        self.logtext.see("end")
+        self.details_lbl.config(text="Hide details ▴")
+        w.protocol("WM_DELETE_WINDOW", lambda: self.toggle_details())
+
+    def log_add(self, text):
+        self.logbuf.append(text)
+        if self.logwin and self.logwin.winfo_exists():
+            self.logtext.insert("end", text)
+            self.logtext.see("end")
+
+    def log_all(self):
+        return "".join(self.logbuf)
+
+    # ------------------------------------------------------------ state
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def update_buttons(self):
+        st = load_state(self.sd)
+        busy = self.running() or bool(self.chain)
+        unfinished = bool(st.get("phase")) and st.get("phase") != "done"
+        if self.running() and self.job in ("health", "blocks"):
+            self.btn_stop.pack(side="left", padx=8)
+        else:
+            self.btn_stop.pack_forget()
+        self.btn_start.set_enabled(not busy and not unfinished)
+        self.btn_resume.set_enabled(unfinished and not busy)
+        self.btn_open.set_enabled(st.get("phase") == "done" and not busy)
+        if unfinished and not busy:
+            self.status.config(text="An unfinished conversion was found")
+            self.substatus.config(text=f"{st.get('disk')} - pass {st.get('round')}. Click Resume to "
+                                       "continue where it stopped.")
+
+    def refresh(self):
+        if self.running():
+            return
+        self.tree.delete(*self.tree.get_children())
+        self.sel_info.config(text="Scanning drives...", fg=MUTED)
+        self.config(cursor="watch")
+
+        def work():
+            rows = scan_partitions()
+            self.after(0, lambda: self.fill(rows))
+        threading.Thread(target=work, daemon=True).start()
+
+    def fill(self, rows):
+        self.config(cursor="")
+        self.rows = rows
+        for i, r in enumerate(rows):
+            ok = r["fstype"] in SOURCES
+            tags = ["odd"] if i % 2 else []
+            if not ok:
+                tags.append("bad")
+            free = gbs(r["free"]) if r["free"] is not None else ("—" if not ok else "can't read")
+            self.tree.insert("", "end", iid=str(i), tags=tags, values=(
+                r["path"], r["fstype"], gbs(r["size"]), r["label"] or "—", free,
+                f"{r['model'] or r['disk']}  {r['tran']}".strip()))
+        if not rows:
+            self.sel_info.config(text="No partitions found. Plug in the drive and click Refresh.",
+                                 fg=MUTED)
+            return
+        first = next((i for i, r in enumerate(rows) if r["fstype"] in SOURCES), None)
+        if first is not None:
+            self.tree.selection_set(str(first))
+        else:
+            self.sel_info.config(text="", fg=MUTED)
+
+    def selected(self):
+        s = self.tree.selection()
+        return self.rows[int(s[0])] if s else None
+
+    def on_select(self, _=None):
+        r = self.selected()
+        if not r:
+            return
+        fs = r["fstype"]
+        if self.ps5:
+            self.set_ps5(False)
+        if fs not in SOURCES:
+            self.info(NOT_SOURCE.get(fs, f"{fs} isn't supported as a source"), bad=True)
+            self.set_tiles(None, set())
+            self.scale.state(["disabled"])
+            self.on_chunk()
+            return
+        same = {"ntfs": "ntfs", "ext4": "ext4", "btrfs": "btrfs"}.get(fs)
+        allowed = {k for k, _, _ in TARGETS if k != same}
+        self.set_tiles(self.target if self.target in allowed else
+                       ("exfat" if "exfat" in allowed else sorted(allowed)[0]), allowed)
+        self.label_var.set(r["label"] or "DATA")
+        if r["free"] is None:
+            self.info("Can't read this partition. If it's from Windows, turn off Fast Startup "
+                      "and shut down fully.", bad=True)
+            self.scale.state(["disabled"])
+        elif r["free"] < MIN_GB * GB:
+            self.info(f"Only {gbs(r['free'])} free - at least {MIN_GB} GB is needed.", bad=True)
+            self.scale.state(["disabled"])
+        else:
+            maxgb = max(MIN_GB, int(r["free"] / GB) - 1)
+            self.scale.configure(from_=MIN_GB, to=maxgb + 0.001)
+            self.chunk_var.set(maxgb)
+            self.scale.state(["!disabled"])
+            self.info(f"✓  {gbs(r['free'])} free  ·  {gbs(r['used'])} of data  ·  ready", bad=False)
+        self.on_chunk()
+
+    def info(self, text, bad):
+        self.sel_info.config(text=text, fg=BAD_FG if bad else OK_FG)
+
+    def set_tiles(self, sel, allowed):
+        self.target = sel
+        for k, t in self.tiles.items():
+            t.set_state(k == sel, k in allowed)
+
+    def pick_target(self, key):
+        self.set_ps5(False)
+        r = self.selected()
+        same = {"ntfs": "ntfs", "ext4": "ext4", "btrfs": "btrfs"}.get(r["fstype"]) if r else None
+        allowed = {k for k, _, _ in TARGETS if k != same} if r and r["fstype"] in SOURCES else set()
+        if key in allowed:
+            self.set_tiles(key, allowed)
+
+    def set_ps5(self, on):
+        self.ps5 = on
+        self.ps5_btn.config(bg=ACCENT if on else ACCENT_LT, fg="white" if on else ACCENT,
+                            text=("✓ " if on else "") + "NTFS → PS5 (exFAT)")
+        self.on_chunk()
+
+    def pick_ps5(self):
+        r = self.selected()
+        if self.running() or self.chain:
+            return
+        if not r or r["fstype"] != "ntfs":
+            self.tell("NTFS → PS5", "Select an NTFS partition first. This option turns it into an exFAT "
+                      "drive the PS5 can read.")
+            return
+        if self.ps5:
+            self.set_ps5(False)
+            return
+        self.set_tiles("exfat", {k for k, _, _ in TARGETS if k != "ntfs"})
+        self.label_var.set("PS5")
+        try:
+            self.chunk_var.set(float(self.scale.cget("to")) - 0.001)
+        except (tk.TclError, ValueError):
+            pass
+        self.set_ps5(True)
+        self.tell("PS5 drive (exFAT)",
+                  "The partition will become exFAT named \"PS5\", using the fastest settings.\n\n"
+                  "Your PS5 can then use it for videos, music, screenshots and clips, saved-data "
+                  "backups and system-update files.\n\nIt can't hold games: to store PS5/PS4 games "
+                  "the PS5 has to format the drive itself as \"USB extended storage\", which erases "
+                  "everything on it. Sony also requires 250 GB-8 TB and USB 5 Gbps or faster for that.",
+                  icon=("i", ACCENT))
+
+    def on_chunk(self):
+        r = self.selected()
+        if not r or r.get("used") is None or r.get("free") is None or r["free"] < MIN_GB * GB:
+            self.chunk_lbl.config(text="—")
+            self.passes_lbl.config(text="Larger is faster — the maximum is quickest.")
+            return
+        c = round(self.chunk_var.get())
+        passes = max(1, -(-int(r["used"]) // int(c * GB)))
+        self.chunk_lbl.config(text=f"{c} GB")
+        self.passes_lbl.config(text=f"About {passes} pass{'es' if passes != 1 else ''}  ·  " +
+                               ("PS5 media drive (videos, music, backups)" if self.ps5 else
+                                "larger is faster, the maximum is quickest"))
+
+    # ------------------------------------------------------------ dialogs
+    def ask(self, title, msg, yes="OK", no="Cancel", kind="primary", expect=None, icon=None):
+        return Dialog(self, title, msg, [(no, False, "secondary"), (yes, True, kind)],
+                      expect=expect, icon=icon).result is True
+
+    def tell(self, title, msg, icon=("ℹ", ACCENT)):
+        Dialog(self, title, msg, [("OK", True, "primary")], icon=icon)
+
+    # ------------------------------------------------------------ actions
+    def start(self):
+        r = self.selected()
+        if not r or r["fstype"] not in SOURCES or not self.target:
+            self.tell("Choose a partition", "Select a partition and a new format first.")
+            return
+        if r["mounted"]:
+            self.tell("Partition in use", f"{r['path']} is open somewhere. Close any windows "
+                      "using it and try again.", icon=("⚠", WARN_FG))
+            return
+        if r["free"] is None or r["free"] < MIN_GB * GB:
+            self.tell("Not enough free space", f"{r['path']} needs at least {MIN_GB} GB free "
+                      f"(it has {gbs(r['free'] or 0)}). Move some files off it first.",
+                      icon=("⚠", WARN_FG))
+            return
+        chunk = round(self.chunk_var.get())
+        maxgb = max(MIN_GB, int(r["free"] / GB) - 1)
+        label = self.label_var.get().strip() or "DATA"
+        tname = "exFAT for PS5" if self.ps5 else dict((k, n) for k, n, _ in TARGETS)[self.target]
+        msg = (f"{r['path']}  ·  {gbs(r['size'])}  ·  {r['fstype']}  '{r['label']}'\n"
+               f"on {r['model'] or r['disk']}\n\n"
+               f"→  {tname} named '{label}', {chunk} GB working space\n\n"
+               "This rewrites the partition table and moves data on the drive. Keep the "
+               "computer plugged in until it says Done.")
+        if not self.ask("Convert this partition?", msg, yes="Convert", expect=r["path"],
+                        icon=("⚠", WARN_FG)):
+            return
+        if os.path.exists(self.sd):
+            os.rename(self.sd, self.sd.rstrip("/") + time.strftime("-old-%Y%m%d-%H%M%S"))
+        os.makedirs(self.sd, exist_ok=True)
+        num = open(f"/sys/class/block/{os.path.basename(r['path'])}/partition").read().strip()
+        self.confirm_name = r["path"]
+        args = ["start", r["disk"], num, "--to", "ps5" if self.ps5 else self.target,
+                "--state-dir", self.sd, "--label", label]
+        if chunk < maxgb:
+            args += ["--chunk-gb", str(chunk)]
+        self.chain = []
+        if self.chk_health.get():
+            self.chain.append(("health", ["health", r["disk"], num]))
+        if self.chk_blocks.get():
+            self.chain.append(("blocks", ["blockcheck", r["disk"], num]))
+        self.chain.append(("convert", args))
+        self.next_step()
+
+    def next_step(self):
+        if not self.chain:
+            self.update_buttons()
+            return
+        job, args = self.chain.pop(0)
+        self.launch(args, job)
+
+    def run_check(self, which):
+        r = self.selected()
+        if self.running() or self.chain:
+            return
+        if not r:
+            self.tell("Choose a partition", "Select the partition (or its drive) to check first.")
+            return
+        num = open(f"/sys/class/block/{os.path.basename(r['path'])}/partition").read().strip()
+        if which == "health":
+            self.launch(["health", r["disk"], num], "health")
+        else:
+            if not self.ask("Bad-block scan", f"Read every block of {r['path']} and the free space "
+                            "after it, to find areas the drive can't read.\n\nThis only reads - "
+                            "nothing is changed - but it is slow: roughly 1.5-3 hours per TB. "
+                            "You can stop it at any time.", yes="Start scan"):
+                return
+            self.launch(["blockcheck", r["disk"], num], "blocks")
+
+    def stop_check(self):
+        if self.running() and self.job in ("health", "blocks"):
+            self.chain = []
+            self.proc.terminate()
+
+    def resume(self):
+        self.confirm_name = None
+        self.launch(["resume", "--state-dir", self.sd])
+
+    def launch(self, args, job="convert"):
+        self.job = job
+        self.logbuf = []
+        if self.logwin and self.logwin.winfo_exists():
+            self.logtext.delete("1.0", "end")
+        self.linebuf, self.t0 = "", time.time()
+        self.pbar.config(value=0, style="Clean.Horizontal.TProgressbar")
+        self.pct.config(text="0%")
+        self.status.config(text={"convert": "Starting...", "health": "Checking drive health...",
+                                 "blocks": "Scanning for bad blocks..."}[job])
+        self.substatus.config(text="Reading the drive's self-diagnostics and checking the filesystem"
+                              if job == "health" else "")
+        self.pct.config(text="" if job == "health" else "0%", fg=TEXT)
+        self.proc = subprocess.Popen([sys.executable, "-u", TOOL] + args, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+        fd = self.proc.stdout.fileno()
+
+        def reader():
+            while True:
+                b = os.read(fd, 4096)
+                if not b:
+                    break
+                self.outq.put(b.decode("utf-8", "replace"))
+            self.outq.put(None)
+        threading.Thread(target=reader, daemon=True).start()
+        self.update_buttons()
+
+    def answer(self, text):
+        try:
+            self.proc.stdin.write(text.encode())
+            self.proc.stdin.flush()
+        except (BrokenPipeError, AttributeError):
+            pass
+
+    def tick(self):
+        if self.running() and self.t0:
+            el = int(time.time() - self.t0)
+            self.meta.config(text=f"Elapsed {el // 3600}:{el // 60 % 60:02}:{el % 60:02}  ·  "
+                                  "leave the computer on until it says Done")
+        self.after(1000, self.tick)
+
+    def poll(self):
+        try:
+            while True:
+                chunk = self.outq.get_nowait()
+                if chunk is None:
+                    self.finished()
+                    break
+                self.log_add(chunk)
+                self.linebuf += chunk
+                self.parse()
+        except queue.Empty:
+            pass
+        self.after(150, self.poll)
+
+    def parse(self):
+        lines = self.linebuf.split("\n")
+        tail = lines[-1]
+        for ln in lines[:-1]:
+            m = re.search(r"--- phase (\w+) \(round (\d+)\)", ln)
+            if m:
+                self.status.config(text=PHASES.get(m.group(1), m.group(1)))
+                self.substatus.config(text=f"Pass {max(1, int(m.group(2)))}")
+            m = re.search(r"progress: ([\d.]+)%", ln)
+            if m:
+                v = float(m.group(1))
+                self.pbar.config(value=v)
+                self.pct.config(text=f"{v:.0f}%")
+            m = re.search(r"sliding source: (\S+ \S+)/(\S+ \S+) \((.+)\)", ln)
+            if m:
+                self.substatus.config(text=f"{m.group(1)} of {m.group(2)}  ·  {m.group(3)}")
+            m = re.search(r"pass (\d+): moved (.+), (\d+) files still", ln)
+            if m:
+                self.substatus.config(text=f"Pass {m.group(1)}: moved {m.group(2)}, "
+                                           f"{m.group(3)} files left")
+            m = re.search(r"pass (\d+): target free (.+), moving", ln)
+            if m:
+                self.substatus.config(text=f"Pass {m.group(1)}: copying and verifying files "
+                                           f"({m.group(2)} of room)")
+            m = re.search(r"blockcheck: ([\d.]+)% \((.+) of (.+)\), (\d+) MiB/s, (\d+) bad, (\S+) left", ln)
+            if m:
+                v = float(m.group(1))
+                self.pbar.config(value=v)
+                self.pct.config(text=f"{v:.0f}%")
+                bad = int(m.group(5))
+                self.substatus.config(text=f"{m.group(2)} of {m.group(3)}  ·  {m.group(4)} MiB/s  ·  "
+                                           f"{'no' if not bad else bad} bad block{'' if bad == 1 else 's'}"
+                                           f"  ·  {m.group(6)} left",
+                                      fg=BAD_FG if bad else MUTED)
+            if "shrinking source" in ln:
+                self.substatus.config(text=ln.split("shrinking source", 1)[1].strip())
+            if "ERROR:" in ln:
+                self.status.config(text="Stopped")
+        self.linebuf = tail
+        if tail.endswith("to begin: "):
+            self.linebuf = ""
+            self.answer((self.confirm_name or "") + "\n")
+        elif tail.endswith("type YES: "):
+            self.linebuf = ""
+            left = re.findall(r"^\S+    (.+)$", self.log_all(), re.M)
+            extra = ("\n\nThese items couldn't be moved and will be removed:\n  " +
+                     "\n  ".join(left[:8]) + ("\n  ..." if len(left) > 8 else "")) if left else ""
+            ok = self.ask("Last step", "All your files have been moved.\n\nRemove the empty old "
+                          "partition and let the new format use the whole drive?" + extra,
+                          yes="Finish", no="Not now", icon=("✓", OK_FG))
+            self.answer("YES\n" if ok else "no\n")
+
+    def finished(self):
+        if self.job in ("health", "blocks"):
+            return self.finished_check()
+        rc = self.proc.wait()
+        st = load_state(self.sd)
+        self.meta.config(text="")
+        if st.get("phase") == "done":
+            self.pbar.config(value=100, style="Done.Horizontal.TProgressbar")
+            self.pct.config(text="100%", fg=OK_FG)
+            self.status.config(text="Done - conversion complete")
+            el = int(time.time() - (self.t0 or time.time()))
+            self.substatus.config(text=f"{st.get('tgt_node')}  ·  '{st.get('label')}'  ·  took "
+                                       f"{el // 3600}:{el // 60 % 60:02}:{el % 60:02}")
+            self.tell("Conversion complete", "Your drive has been converted.\n\nClick \"Open "
+                      "converted drive\" to check your files, then power off and remove the USB stick.",
+                      icon=("✓", OK_FG))
+        else:
+            self.status.config(text="Stopped - nothing is lost")
+            err = [l.split("ERROR:", 1)[1].strip() for l in self.log_all().splitlines()
+                   if "ERROR:" in l]
+            self.substatus.config(text="Fix the problem below, then click Resume.")
+            self.tell("Conversion paused", (err[-1] if err else f"The converter stopped (code {rc}).")
+                      + "\n\nNothing is lost. Fix the problem and click Resume.",
+                      icon=("⚠", WARN_FG))
+            self.toggle_details(force_open=True)
+        self.proc = None
+        self.update_buttons()
+        self.refresh()
+
+    def finished_check(self):
+        rc = self.proc.wait()
+        job, out = self.job, self.log_all()
+        self.proc = None
+        self.substatus.config(fg=MUTED)
+        tag = "HEALTH-JSON: " if job == "health" else "BLOCKCHECK-JSON: "
+        line = next((l for l in reversed(out.splitlines()) if l.startswith(tag)), None)
+        res = json.loads(line[len(tag):]) if line else None
+        sym = {"ok": ("✓", OK_FG), "info": ("•", MUTED), "unknown": ("?", MUTED),
+               "warn": ("⚠", WARN_FG), "fail": ("✕", BAD_FG)}
+        cont = bool(self.chain)
+        if res is None:
+            self.status.config(text="Check stopped")
+            self.substatus.config(text="")
+            self.pbar.config(value=0)
+            self.chain = []
+            self.update_buttons()
+            return
+        if job == "health":
+            v = res["verdict"]
+            rows = [(*sym[i["level"]], i["text"]) for i in res["items"]]
+            head = {"ok": "No problems found." if res["smart"] else
+                    "No problems found. (The drive's own health data isn't available - usual for "
+                    "USB enclosures.)",
+                    "unknown": "Couldn't read the drive's health data; nothing bad was found.",
+                    "warn": "Some warning signs were found. Make sure you have a backup; a bad-block "
+                            "scan is recommended before converting.",
+                    "fail": "This drive has a problem. Don't convert it - copy your files to "
+                            "another drive instead."}[v]
+            model = " ".join(x for x in (res.get("model"), res.get("serial")) if x)
+            self.status.config(text={"ok": "Health check passed", "unknown": "Health check done",
+                                     "warn": "Health check: warnings", "fail": "Health check: problem found"}[v])
+            self.substatus.config(text=model)
+            self.pct.config(text="")
+            bad = v in ("warn", "fail")
+        else:
+            nb = res["bad_blocks"]
+            rows = [("✕", BAD_FG, f"Sectors {a}-{a + c - 1} can't be read") for a, c in res["bad_ranges"][:8]]
+            if nb:
+                head = (f"{nb} unreadable block{'s' if nb != 1 else ''} found. Converting moves data "
+                        "around and is likely to fail on these. Copy your files to another drive instead.")
+                if not res["complete"]:
+                    pct = 100 * res["scanned"] / max(1, res["end"] - res["start"])
+                    head += f"\n\n(The scan was stopped at {pct:.0f}% - there may be more.)"
+            elif not res["complete"]:
+                head = "The scan was stopped before the end. No bad blocks were found in the part scanned."
+            else:
+                head = (f"No bad blocks found. {human_bytes(res['scanned'])} read in "
+                        f"{res['seconds'] / 60:.0f} min.")
+                rows = [("✓", OK_FG, f"Checked: {res['what']}")]
+            self.status.config(text="Bad-block scan: " + ("problems found" if nb else
+                                                          "stopped" if not res["complete"] else "passed"))
+            self.substatus.config(text=f"{human_bytes(res['scanned'])} read", fg=BAD_FG if nb else MUTED)
+            bad = bool(nb) or not res["complete"]
+            v = "fail" if nb else ("warn" if not res["complete"] else "ok")
+        self.meta.config(text="")
+        self.update_buttons()
+        title = "Health check" if job == "health" else "Bad-block scan"
+        icon = sym[v if v in sym else "info"]
+        if cont and bad:
+            keep = Dialog(self, title, head + "\n\nContinue with the conversion anyway?",
+                          [("Stop here", False, "secondary"),
+                           ("Convert anyway", True, "danger" if v == "fail" else "primary")],
+                          icon=icon, rows=rows).result is True
+            if not keep:
+                self.chain = []
+        elif cont:
+            pass                                 # all good: go straight on to the next step
+        else:
+            Dialog(self, title, head, [("OK", True, "primary")], icon=icon, rows=rows)
+        if self.chain:
+            self.next_step()
+        else:
+            self.update_buttons()
+
+    def open_drive(self):
+        st = load_state(self.sd)
+        node, t = st.get("tgt_node"), st.get("tgt")
+        mnt = "/mnt/converted"
+        os.makedirs(mnt, exist_ok=True)
+        if not os.path.ismount(mnt):
+            cmd = ["ntfs-3g", node, mnt] if t == "ntfs" else ["mount", node, mnt]
+            if sh(cmd).returncode != 0:
+                self.tell("Can't open the drive", f"Could not mount {node}.", icon=("⚠", WARN_FG))
+                return
+        subprocess.Popen(["thunar", mnt])
+
+    def leave_ok(self):
+        if self.running():
+            self.tell("Conversion running", "Please wait until it finishes.\n\nIf you really have "
+                      "to stop, it can be resumed later from where it left off.", icon=("⚠", WARN_FG))
+            return False
+        return True
+
+    def poweroff(self):
+        if self.leave_ok() and self.ask("Power off?", "Power off the computer now?", yes="Power off"):
+            sh(["sync"]); sh(["umount", "/mnt/converted"]); sh(["umount", STATE_MNT])
+            subprocess.Popen(["systemctl", "poweroff"])
+
+    def reboot(self):
+        if self.leave_ok() and self.ask("Restart?", "Restart the computer now?", yes="Restart"):
+            sh(["sync"]); sh(["umount", "/mnt/converted"]); sh(["umount", STATE_MNT])
+            subprocess.Popen(["systemctl", "reboot"])
+
+    def on_close(self):
+        if self.leave_ok():
+            self.destroy()
+
+
+if __name__ == "__main__":
+    App().mainloop()

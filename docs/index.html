@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Partition Swapper: change a drive's format without losing files</title>
+<meta name="description" content="Free tool that converts a drive from NTFS, ext4 or btrfs to exFAT, NTFS, FAT32, ext4, btrfs or XFS in place. Bootable USB, Windows USB creator, NTFS to PS5 (exFAT) option.">
+<link rel="icon" href="favicon.png">
+<style>
+  :root { --bg:#0f1420; --card:#171e2e; --text:#e8ecf4; --muted:#9aa5bb; --accent:#3b82f6; --accent2:#22c55e; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--text); line-height:1.55; }
+  .wrap { max-width:980px; margin:0 auto; padding:32px 20px 60px; }
+  header { text-align:center; padding:24px 0 8px; }
+  header img { max-width:520px; width:100%; }
+  .tag { color:var(--muted); font-size:1.15rem; margin:8px 0 28px; }
+  .btns { display:flex; gap:14px; justify-content:center; flex-wrap:wrap; }
+  .btn { display:inline-block; padding:14px 22px; border-radius:12px; text-decoration:none; font-weight:600; color:#fff; background:var(--accent); }
+  .btn.alt { background:transparent; border:1px solid #33405a; color:var(--text); }
+  .btn small { display:block; font-weight:400; opacity:.8; font-size:.8rem; }
+  .shot { display:block; width:100%; border-radius:14px; margin:36px 0; box-shadow:0 10px 40px rgba(0,0,0,.45); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:16px; }
+  .card { background:var(--card); border-radius:14px; padding:20px; }
+  .card h3 { margin:0 0 6px; font-size:1.05rem; }
+  .card p { margin:0; color:var(--muted); }
+  h2 { margin:44px 0 14px; }
+  ol li { margin:6px 0; }
+  .warn { background:#2a1f12; border-left:4px solid #f59e0b; padding:14px 18px; border-radius:8px; margin:24px 0; }
+  table { border-collapse:collapse; width:100%; }
+  td, th { text-align:left; padding:10px; border-bottom:1px solid #26304a; }
+  footer { color:var(--muted); text-align:center; margin-top:50px; font-size:.9rem; }
+  a { color:#7fb0ff; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img src="logo.png" alt="Partition Swapper">
+    <p class="tag">Change a drive's format in place, without needing a second drive. Free and open source.</p>
+    <div class="btns">
+      <a class="btn" href="https://github.com/albinorhino00/partition-swapper/releases/latest/download/PartitionSwapper-USB-Creator.exe">⬇ USB Creator for Windows<small>downloads the ISO and makes the stick for you</small></a>
+      <a class="btn alt" href="https://github.com/albinorhino00/partition-swapper/releases/latest/download/partitionswapper-live.iso">Download ISO<small>about 470 MB · for Rufus, Etcher or dd</small></a>
+      <a class="btn alt" href="https://github.com/albinorhino00/partition-swapper">Source code<small>GPL-3.0 on GitHub</small></a>
+    </div>
+  </header>
+
+  <img class="shot" src="screenshot-ps5.png" alt="Partition Swapper window with NTFS to PS5 selected">
+
+  <div class="grid">
+    <div class="card"><h3>NTFS → PS5 (exFAT)</h3><p>One click makes a Windows drive readable by a PlayStation 5 for media, captures and backups, keeping your files.</p></div>
+    <div class="card"><h3>Many formats</h3><p>From NTFS, ext2/3/4 or btrfs to exFAT, NTFS, FAT32, ext4, btrfs or XFS.</p></div>
+    <div class="card"><h3>Every file verified</h3><p>Each file is copied, checked with SHA-256, and only then removed from the old format.</p></div>
+    <div class="card"><h3>Survives power cuts</h3><p>Progress is saved after every step. Boot the USB again and click Resume.</p></div>
+    <div class="card"><h3>Health and bad-block checks</h3><p>Optional SMART + filesystem check and a read-only surface scan before you start.</p></div>
+    <div class="card"><h3>Boots anywhere</h3><p>BIOS and UEFI PCs, with Secure Boot left on. Everything runs from the USB.</p></div>
+  </div>
+
+  <h2>How to use it</h2>
+  <ol>
+    <li><b>Back up anything you can't afford to lose.</b></li>
+    <li>Run the <b>USB Creator</b> on Windows, pick a USB stick (1 GB+, it will be erased) and click Create. If SmartScreen warns, click <i>More info → Run anyway</i>.</li>
+    <li>Make sure the drive you'll convert has <b>25 GB or more free</b>, and turn off Windows <i>Fast Startup</i> for NTFS drives.</li>
+    <li>Let the creator restart the PC into the USB (or use your boot-menu key: F12, F11, F8, F9 or Esc).</li>
+    <li>Pick the partition and the new format, click <b>Start conversion</b>, and leave the PC on until it says Done.</li>
+  </ol>
+
+  <div class="warn"><b>New software.</b> Partition Swapper is tested on virtual disks, including crash-and-resume and injected bad sectors, but test it on a backed-up drive first. Don't use it on the drive your operating system runs from. Games on PS5 need the console's own "USB extended storage" format.</div>
+
+  <h2>Formats</h2>
+  <table>
+    <tr><th>Convert from</th><td>NTFS, ext2, ext3, ext4, btrfs</td></tr>
+    <tr><th>Convert to</th><td>exFAT, NTFS, FAT32, ext4, btrfs, XFS</td></tr>
+  </table>
+
+  <footer>
+    © 2026 Apps By Us LLC · Free software under the <a href="https://github.com/albinorhino00/partition-swapper/blob/main/LICENSE">GNU GPL v3</a>, with no warranty ·
+    <a href="https://github.com/albinorhino00/partition-swapper/issues">Report a problem</a>
+  </footer>
+</div>
+</body>
+</html>

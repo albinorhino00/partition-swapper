@@ -1,0 +1,6 @@
+out/
+*.iso
+*.iso.part*
+*.exe
+*.res
+__pycache__/
