@@ -21,6 +21,9 @@ Partition Swapper turns a drive from one format into another — for example **N
 **NTFS → ext4**, or **ext4 → NTFS** — *without* needing a second drive to hold your files
 while it works. It runs from a bootable USB stick with a simple point-and-click interface.
 
+> ⚠ **Back up first.** Partition Swapper is provided as-is with no warranty; Apps By Us LLC accepts
+> no liability for lost or damaged data. See the [disclaimer](DISCLAIMER.md).
+
 <p align="center"><img src="docs/screenshot-ps5.png" alt="Partition Swapper with the NTFS to PS5 option selected" width="760"></p>
 
 ## What it can do
@@ -81,6 +84,15 @@ sudo partitionswapper.py blockcheck /dev/sdX 1      # bad-block scan (read-only,
 
 - **Live ISO** (Ubuntu 24.04 host, root): `sudo live/build-live.sh` → `live/out/partitionswapper-live.iso`
 - **USB Creator** (Linux with mono): `sudo apt install mono-devel binutils-mingw-w64-x86-64`, then `usb-creator/build.sh`
+
+## ⚠ Disclaimer: no liability for lost or damaged data
+
+**Use Partition Swapper at your own risk.** Converting a drive rewrites its partition table and
+moves raw data, and files can be lost or damaged (power cuts, failing drives, user error or bugs).
+Partition Swapper is provided **"as is", with no warranty**, and **Apps By Us LLC and the
+contributors accept no liability for any data that is lost, corrupted or damaged**, or for any
+other damage or data-recovery costs arising from its use. **Back up everything first.**
+Full text: [DISCLAIMER.md](DISCLAIMER.md).
 
 ## Status and safety
 

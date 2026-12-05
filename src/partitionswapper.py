@@ -1273,6 +1273,13 @@ def check_tools(src_kind, tgt):
         die("missing tools: " + " ".join(missing))
 
 
+DISCLAIMER = (
+    "  DISCLAIMER: Partition Swapper is provided AS IS, with NO WARRANTY. Data can be lost or\n"
+    "  damaged during conversion (power cuts, failing drives, user error or bugs). Apps By Us\n"
+    "  LLC and the contributors accept NO LIABILITY for any lost, corrupted or damaged data or\n"
+    "  data-recovery costs. By continuing you accept this and confirm you have a backup.\n")
+
+
 def cmd_start(a):
     disk = a.disk
     if not kernel_matches(disk):
@@ -1387,6 +1394,7 @@ def cmd_start(a):
         r = run_block_scan(disk, a.partition, "work")
         if (r["bad_blocks"] or not r["complete"]) and not a.ignore_check_failures:
             die("bad-block scan found problems or was stopped - not converting")
+    print(DISCLAIMER)
     if not a.yes and input(f"Type the partition name {p['node']} to begin: ") != p["node"]:
         die("aborted")
     st.save()

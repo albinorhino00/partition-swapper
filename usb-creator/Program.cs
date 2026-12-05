@@ -686,7 +686,8 @@ namespace AppsByUs.UsbCreator
             if (d.Size < (img != null ? img.Length : 1000000000L)) { Warn("That USB drive is too small (it needs at least 1 GB)."); return; }
             var ok = MessageBox.Show(this,
                 string.Format("Erase this USB drive and write Partition Swapper to it?\n\n   Disk #{0}  ·  {1}  ·  {2:N1} GB{3}\n\n" +
-                              "EVERYTHING on it will be deleted.", d.Number, d.Name, d.Size / 1e9,
+                              "EVERYTHING on it will be deleted.\n\nPartition Swapper is provided as-is, with no warranty. Apps By Us LLC " +
+                              "accepts no liability for lost or damaged data on any drive. Back up first.", d.Number, d.Name, d.Size / 1e9,
                               d.Letters == "" ? "" : "  ·  " + d.Letters),
                 "Erase USB drive?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (ok != DialogResult.Yes) return;

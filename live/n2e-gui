@@ -708,7 +708,10 @@ class App(tk.Tk):
                f"on {r['model'] or r['disk']}\n\n"
                f"→  {tname} named '{label}', {chunk} GB working space\n\n"
                "This rewrites the partition table and moves data on the drive. Keep the "
-               "computer plugged in until it says Done.")
+               "computer plugged in until it says Done.\n\n"
+               "DISCLAIMER: Partition Swapper is provided as-is, with no warranty. Data can be "
+               "lost or damaged during conversion. Apps By Us LLC accepts no liability for lost "
+               "or damaged data. By converting you accept this and confirm you have a backup.")
         if not self.ask("Convert this partition?", msg, yes="Convert", expect=r["path"],
                         icon=("⚠", WARN_FG)):
             return
