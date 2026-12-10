@@ -88,9 +88,40 @@ namespace AppsByUs.UsbCreator
         public string ExpectedSha;   // lower-case hex, or null
         public string Describe;
 
+        // All-in-one build: the ISO is appended to this .exe, followed by a 48-byte trailer:
+        // 32-byte SHA-256 of the ISO, 8-byte little-endian ISO length, 8-byte magic "PSWAPISO".
+        public string SelfPath; public long SelfOffset;
+        public const string Magic = "PSWAPISO";
+
+        public static ImageSource FromSelf()
+        {
+            try
+            {
+                string exe = System.Reflection.Assembly.GetExecutingAssembly().Location;
+                using (var f = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (f.Length < 48 + 1000000) return null;
+                    var t = new byte[48];
+                    f.Seek(-48, SeekOrigin.End);
+                    if (f.Read(t, 0, 48) != 48) return null;
+                    if (System.Text.Encoding.ASCII.GetString(t, 40, 8) != Magic) return null;
+                    long len = BitConverter.ToInt64(t, 32);
+                    long off = f.Length - 48 - len;
+                    if (len <= 0 || off < 4096) return null;
+                    var img = new ImageSource { SelfPath = exe, SelfOffset = off, Length = len };
+                    img.ExpectedSha = BitConverter.ToString(t, 0, 32).Replace("-", "").ToLowerInvariant();
+                    img.Describe = string.Format("Built-in image  ·  {0:N0} MB", len / 1000000);
+                    return img;
+                }
+            }
+            catch { return null; }
+        }
+
         public static ImageSource Find(out string error)
         {
             error = null;
+            var self = FromSelf();
+            if (self != null) return self;
             var dirs = new List<string> { AppDomain.CurrentDomain.BaseDirectory };
             string dl = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
             if (Directory.Exists(dl)) dirs.Add(dl);
@@ -124,7 +155,11 @@ namespace AppsByUs.UsbCreator
             return null;
         }
 
-        public Stream Open() { return new ConcatStream(Files); }
+        public Stream Open()
+        {
+            if (SelfPath != null) return new SliceStream(SelfPath, SelfOffset, Length);
+            return new ConcatStream(Files);
+        }
 
         public static ImageSource FromFile(string path, string sha)
         {
@@ -135,6 +170,33 @@ namespace AppsByUs.UsbCreator
             img.Describe = string.Format("{0}  ·  {1:N0} MB  ·  downloaded", Path.GetFileName(path), img.Length / 1000000);
             return img;
         }
+    }
+
+    // reads one region of a file (the image built into the all-in-one .exe)
+    class SliceStream : Stream
+    {
+        readonly FileStream f; long left;
+        public SliceStream(string path, long off, long len)
+        {
+            f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+            f.Seek(off, SeekOrigin.Begin); left = len;
+        }
+        public override int Read(byte[] buf, int off, int count)
+        {
+            if (left <= 0) return 0;
+            int n = f.Read(buf, off, (int)Math.Min(count, left));
+            left -= n; return n;
+        }
+        protected override void Dispose(bool d) { f.Dispose(); base.Dispose(d); }
+        public override bool CanRead { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return false; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+        public override void Flush() { }
+        public override long Seek(long o, SeekOrigin s) { throw new NotSupportedException(); }
+        public override void SetLength(long v) { throw new NotSupportedException(); }
+        public override void Write(byte[] b, int o, int c) { throw new NotSupportedException(); }
     }
 
     // reads several files one after another as if they were one
