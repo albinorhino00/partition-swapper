@@ -998,17 +998,29 @@ class App(tk.Tk):
 
     def poweroff(self):
         if self.leave_ok() and self.ask("Power off?", "Power off the computer now?", yes="Power off"):
+            self.donate_note()
             sh(["sync"]); sh(["umount", "/mnt/converted"]); sh(["umount", STATE_MNT])
             subprocess.Popen(["systemctl", "poweroff"])
 
     def reboot(self):
         if self.leave_ok() and self.ask("Restart?", "Restart the computer now?", yes="Restart"):
+            self.donate_note()
             sh(["sync"]); sh(["umount", "/mnt/converted"]); sh(["umount", STATE_MNT])
             subprocess.Popen(["systemctl", "reboot"])
 
     def on_close(self):
         if self.leave_ok():
+            self.donate_note()
             self.destroy()
+
+    def donate_note(self):
+        if getattr(self, "_donate_shown", False):
+            return
+        self._donate_shown = True
+        self.tell("Did Partition Swapper help?",
+                  "Thanks for using Partition Swapper! It's free.\n\n"
+                  "If this tool helped you, please consider donating $3 through our website:\n\n"
+                  "appsbyus.store/partition-swapper", icon=("♥", ACCENT))
 
 
 if __name__ == "__main__":

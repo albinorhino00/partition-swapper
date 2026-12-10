@@ -541,7 +541,8 @@ namespace AppsByUs.UsbCreator
         ImageSource img; string imgErr;
         ListView list; Label lblImage, lblStatus, lblDetail; ProgressBar bar;
         Button btnCreate, btnClose; CheckBox chkRestart; LinkLabel lnkRefresh;
-        bool busy;
+        bool busy, askedDonate;
+        public const string DonateUrl = "https://appsbyus.store/partition-swapper/#donate";
 
         public MainForm()
         {
@@ -634,7 +635,20 @@ namespace AppsByUs.UsbCreator
                 lblImage.ForeColor = Muted;
             }
             LoadDisks();
-            FormClosing += (s, e) => { if (busy) { e.Cancel = true; Warn("Please wait until the USB drive is finished."); } };
+            FormClosing += (s, e) =>
+            {
+                if (busy) { e.Cancel = true; Warn("Please wait until the USB drive is finished."); return; }
+                if (e.CloseReason != CloseReason.UserClosing || askedDonate) return;
+                askedDonate = true;
+                var r = MessageBox.Show(this,
+                    "Thanks for using Partition Swapper!\n\nIt's free. If this tool helped you, please consider " +
+                    "donating $3 through our website, appsbyus.store.\n\nOpen the donation page now?",
+                    "Did Partition Swapper help?", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (r == DialogResult.Yes)
+                {
+                    try { Process.Start(new ProcessStartInfo(DonateUrl) { UseShellExecute = true }); } catch { }
+                }
+            };
         }
 
         Control Step(int n, string title, int x, int y)

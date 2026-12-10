@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/albinorhino00/partition-swapper/releases/latest/download/PartitionSwapper-USB-Creator.exe"><b>⬇ Download the USB Creator for Windows</b></a>
+  <a href="https://appsbyus.store/downloads/PartitionSwapper-USB-Creator.exe"><b>⬇ Download the USB Creator for Windows</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/albinorhino00/partition-swapper/releases/latest/download/partitionswapper-live.iso">Download the ISO</a>
   &nbsp;·&nbsp;
@@ -48,7 +48,7 @@ exFAT, FAT32 and XFS can't be converted *from*, because no reliable tool can shr
 1. **Back up anything you can't afford to lose.** The tool is careful, but it rewrites the
    partition table and moves raw data.
 2. **Make the USB stick** (1 GB or more; it will be erased):
-   - **Windows:** run **[PartitionSwapper-USB-Creator.exe](https://github.com/albinorhino00/partition-swapper/releases/latest/download/PartitionSwapper-USB-Creator.exe)**.
+   - **Windows:** run **[PartitionSwapper-USB-Creator.exe](https://appsbyus.store/downloads/PartitionSwapper-USB-Creator.exe)**.
      It downloads the ISO (about 470 MB), checks it, writes the stick, verifies it and can
      restart your PC straight into it. Windows SmartScreen may warn the first time because the
      program isn't code-signed yet: click **More info → Run anyway**.
@@ -100,6 +100,16 @@ Partition Swapper has been tested on virtual disks (every source/target pair, cr
 during the data slide, injected bad sectors) but is new software. **Test it on a drive you have
 backed up first**, and please [report problems](https://github.com/albinorhino00/partition-swapper/issues).
 Don't use it on the drive your operating system runs from.
+
+## 🚫 Do not sell or redistribute
+
+Partition Swapper is free. **Do not sell it under any circumstances**, and please don't re-upload or
+redistribute it without written permission from Apps By Us LLC. Official downloads are only at
+[appsbyus.store/partition-swapper](https://appsbyus.store/partition-swapper/) and this GitHub repository.
+The **Partition Swapper™** name and logo belong to Apps By Us LLC and may not be used on copies that are
+redistributed or sold without permission; modified versions must use a different name and logo.
+
+If Partition Swapper helped you, you can [donate $3](https://appsbyus.store/partition-swapper/#donate). Thank you!
 
 ## Licence
 
