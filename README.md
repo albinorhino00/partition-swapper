@@ -52,8 +52,9 @@ exFAT, FAT32 and XFS can't be converted *from*, because no reliable tool can shr
      It downloads the ISO (about 470 MB), checks it, writes the stick, verifies it and can
      restart your PC straight into it. Windows SmartScreen may warn the first time because the
      program isn't code-signed yet: click **More info → Run anyway**.
-   - **Linux / macOS:** download the ISO and run `sudo sh scripts/burn-usb.sh`, or use
-     balenaEtcher / Rufus ("DD Image" mode).
+   - **Linux:** download **[PartitionSwapper-USB-Creator-Linux.tar.gz](https://appsbyus.store/downloads/PartitionSwapper-USB-Creator-Linux.tar.gz)**,
+     extract it and run `./partitionswapper-usb-creator`. Same steps as the Windows version, in a window or the terminal.
+   - **macOS / other:** download the ISO and use balenaEtcher, or `sudo sh scripts/burn-usb.sh`.
 3. **In Windows:** empty the Recycle Bin, make sure the drive has **25 GB+ free**, and turn off
    *Fast Startup* if you'll convert an NTFS drive.
 4. **Boot from the USB** (boot-menu key: F12, F11, F8, F9 or Esc). The Partition Swapper window

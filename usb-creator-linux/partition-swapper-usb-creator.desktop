@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Partition Swapper USB Creator
+Comment=Write the Partition Swapper boot USB
+Exec=sh -c 'cd "$(dirname "%k")" && ./partitionswapper-usb-creator'
+Icon=utilities-terminal
+Terminal=true
+Categories=System;Utility;

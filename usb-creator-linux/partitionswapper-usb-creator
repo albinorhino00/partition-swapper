@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Apps By Us LLC - Partition Swapper
+#
+# Partition Swapper USB Creator for Linux.
+# Picks a USB drive, downloads the Partition Swapper live image if needed (with resume and
+# SHA-256 check), writes it, reads it back to verify, and can restart into it.
+# Window if Tk is available (python3-tk), otherwise the same steps in the terminal.
+#
+#   chmod +x partitionswapper-usb-creator && ./partitionswapper-usb-creator
+#   ./partitionswapper-usb-creator --cli            # terminal only
+#   ./partitionswapper-usb-creator --iso FILE       # use an ISO you already have
+
+import hashlib, json, os, shutil, subprocess, sys, threading, time, urllib.request
+
+APP = "Partition Swapper USB Creator"
+VERSION = "2.0"
+BASE = "https://github.com/albinorhino00/partition-swapper/releases/latest/download/"
+ISO = "partitionswapper-live.iso"
+DONATE = "https://appsbyus.store/partition-swapper/#donate"
+CHUNK = 4 << 20
+DISCLAIMER = ("Partition Swapper is provided as-is, with no warranty. Apps By Us LLC accepts no "
+              "liability for lost or damaged data on any drive. Back up first.")
+
+
+# ------------------------------------------------------------------ helpers
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1000
+
+
+def run(cmd, **kw):
+    try:
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+    except FileNotFoundError:                       # optional tool not installed
+        return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not found")
+
+
+def cache_dir():
+    here = os.path.dirname(os.path.abspath(sys.argv[0]))
+    if os.access(here, os.W_OK):
+        return here
+    d = "/var/tmp/partition-swapper"
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def find_local_iso():
+    dirs = [os.path.dirname(os.path.abspath(sys.argv[0])), os.getcwd()]
+    home = os.path.expanduser("~" + (os.environ.get("SUDO_USER") or ""))
+    dirs.append(os.path.join(home, "Downloads"))
+    for d in dirs:
+        p = os.path.join(d, ISO)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def read_sha_file(path):
+    try:
+        tok = open(path).read().split()
+        if tok and len(tok[0]) == 64:
+            return tok[0].lower()
+    except OSError:
+        pass
+    return None
+
+
+def sha256_file(path, length=None, progress=None):
+    h, done = hashlib.sha256(), 0
+    total = length or os.path.getsize(path)
+    with open(path, "rb") as f:
+        try:
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        except (AttributeError, OSError):
+            pass
+        while done < total:
+            b = f.read(min(CHUNK, total - done))
+            if not b:
+                break
+            h.update(b)
+            done += len(b)
+            if progress:
+                progress(done, total)
+    return h.hexdigest(), done
+
+
+# ------------------------------------------------------------------ USB drives
+def usb_drives():
+    test = os.environ.get("PS_TEST_DEVICE")        # for testing with a loop device
+    out = run(["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,MODEL,VENDOR,TRAN,RM,HOTPLUG,TYPE,MOUNTPOINTS"])
+    if out.returncode:
+        return []
+    drives = []
+    system_mounts = {"/", "/boot", "/boot/efi", "/usr", "/home", "[SWAP]"}
+
+    def mounts(dev):
+        m = [x for x in (dev.get("mountpoints") or []) if x]
+        for c in dev.get("children") or []:
+            m += mounts(c)
+        return m
+
+    for d in json.loads(out.stdout).get("blockdevices", []):
+        if d.get("type") not in ("disk", "loop"):
+            continue
+        if test:
+            if d.get("path") != test:
+                continue
+        elif d.get("type") != "disk" or not (d.get("tran") == "usb" or d.get("hotplug") or d.get("rm")):
+            continue
+        mp = mounts(d)
+        if set(mp) & system_mounts:
+            continue                                  # never offer the running system's disk
+        size = int(d.get("size") or 0)
+        if size <= 0:
+            continue
+        name = " ".join(x for x in ((d.get("vendor") or "").strip(), (d.get("model") or "").strip()) if x) or d["name"]
+        drives.append({"path": d["path"], "name": name, "size": size, "mounts": mp})
+    return drives
+
+
+def unmount_all(dev):
+    out = run(["lsblk", "-ln", "-o", "PATH,MOUNTPOINT", dev])
+    for line in out.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[1].strip():
+            r = run(["umount", parts[0]])
+            if r.returncode:
+                raise RuntimeError(f"Couldn't unmount {parts[0]} ({parts[1].strip()}). Close any windows using the USB drive and try again.")
+
+
+# ------------------------------------------------------------------ download
+def download(dest_dir, status):
+    """Download ISO + .sha256 with resume. status(text, fraction or None)."""
+    status("Checking the latest version…", None)
+    req = urllib.request.Request(BASE + ISO + ".sha256", headers={"User-Agent": f"PartitionSwapper-USB-Creator-Linux/{VERSION}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        sha = r.read().decode().split()[0].lower()
+    final = os.path.join(dest_dir, ISO)
+    if os.path.isfile(final) and read_sha_file(final + ".sha256") == sha:
+        return final, sha
+    part = final + ".download"
+    for attempt in range(5):
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        req = urllib.request.Request(BASE + ISO, headers={"User-Agent": f"PartitionSwapper-USB-Creator-Linux/{VERSION}",
+                                                          **({"Range": f"bytes={have}-"} if have else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                if have and r.status != 206:
+                    have = 0
+                total = have + int(r.headers.get("Content-Length") or 0)
+                with open(part, "ab" if have else "wb") as f:
+                    t0, got0 = time.time(), have
+                    while True:
+                        b = r.read(1 << 20)
+                        if not b:
+                            break
+                        f.write(b)
+                        have += len(b)
+                        speed = (have - got0) / max(0.5, time.time() - t0)
+                        status(f"Downloading {human(have)} of {human(total)}  ·  {human(speed)}/s", have / total if total else None)
+            break
+        except Exception as e:
+            if attempt == 4:
+                raise RuntimeError(f"Download failed: {e}")
+            status(f"Connection problem, retrying ({attempt + 1}/5)…", None)
+            time.sleep(3)
+    status("Checking the download…", None)
+    got, _ = sha256_file(part, progress=lambda d, t: status(f"Checking the download… {100 * d // t}%", d / t))
+    if got != sha:
+        os.remove(part)
+        raise RuntimeError("The download was damaged (checksum mismatch). Please try again.")
+    os.replace(part, final)
+    with open(final + ".sha256", "w") as f:
+        f.write(f"{sha}  {ISO}\n")
+    return final, sha
+
+
+# ------------------------------------------------------------------ write + verify
+def write_image(iso, dev, expected_sha, status):
+    size = os.path.getsize(iso)
+    unmount_all(dev)
+    run(["wipefs", "-a", dev])
+    status("Writing…", 0.0)
+    fd = os.open(dev, os.O_WRONLY)
+    try:
+        with open(iso, "rb") as src:
+            done, t0 = 0, time.time()
+            while True:
+                b = src.read(CHUNK)
+                if not b:
+                    break
+                mv = memoryview(b)
+                while mv:
+                    n = os.write(fd, mv)
+                    mv = mv[n:]
+                done += len(b)
+                if done % (64 << 20) < CHUNK:
+                    os.fsync(fd)
+                speed = done / max(0.5, time.time() - t0)
+                status(f"Writing {human(done)} of {human(size)}  ·  {human(speed)}/s", done / size)
+        status("Finishing writing (flushing to the USB drive)…", None)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    run(["blockdev", "--flushbufs", dev])
+    status("Verifying…", 0.0)
+    want = expected_sha or sha256_file(iso)[0]
+    got, n = sha256_file(dev, length=size, progress=lambda d, t: status(f"Verifying {100 * d // t}%", d / t))
+    if n != size or got != want:
+        raise RuntimeError("Verification failed: what was read back from the USB drive doesn't match the image. "
+                           "Try again or use another USB drive.")
+    run(["partprobe", dev])
+
+
+# ------------------------------------------------------------------ privileges
+def ensure_root():
+    if os.geteuid() == 0:
+        return
+    me = os.path.abspath(sys.argv[0])
+    py = sys.executable or "python3"
+    env = [f"{k}={os.environ[k]}" for k in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR") if k in os.environ]
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        if shutil.which("pkexec"):
+            os.execvp("pkexec", ["pkexec", "env", *env, f"SUDO_USER={os.environ.get('USER', '')}", py, me, *sys.argv[1:]])
+    if shutil.which("sudo"):
+        print("Partition Swapper needs administrator rights to write the USB drive.")
+        os.execvp("sudo", ["sudo", "-E", py, me, *sys.argv[1:]])
+    sys.exit("Please run this as root (for example: sudo python3 partitionswapper-usb-creator)")
+
+
+def open_url(url):
+    user = os.environ.get("SUDO_USER")
+    cmd = ["xdg-open", url]
+    if user and os.geteuid() == 0:
+        cmd = ["sudo", "-u", user, "env", f"DISPLAY={os.environ.get('DISPLAY', '')}", "xdg-open", url]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------ terminal version
+def cli(iso_arg):
+    print(f"\n  {APP} {VERSION}\n  Writes the Partition Swapper boot USB.\n")
+    drives = usb_drives()
+    if not drives:
+        sys.exit("  No USB drive found. Plug one in (1 GB or larger) and run this again.")
+    for i, d in enumerate(drives, 1):
+        print(f"  {i}) {d['path']}  {d['name']}  {human(d['size'])}" + (f"  (mounted: {', '.join(d['mounts'])})" if d["mounts"] else ""))
+    try:
+        d = drives[int(input("\n  Which USB drive? number: ")) - 1]
+    except (ValueError, IndexError):
+        sys.exit("  Cancelled.")
+    iso, sha = iso_arg, None
+    if iso:
+        sha = read_sha_file(iso + ".sha256")
+    else:
+        iso = find_local_iso()
+        sha = read_sha_file(iso + ".sha256") if iso else None
+    if iso and os.path.getsize(iso) > d["size"]:
+        sys.exit("  That USB drive is too small.")
+    print(f"\n  EVERYTHING on {d['path']} ({d['name']}, {human(d['size'])}) will be erased.\n  {DISCLAIMER}")
+    if input("  Type ERASE to continue: ").strip() != "ERASE":
+        sys.exit("  Cancelled.")
+
+    def status(text, frac):
+        sys.stdout.write("\r  " + text[:76].ljust(76))
+        sys.stdout.flush()
+    try:
+        if not iso:
+            iso, sha = download(cache_dir(), status)
+            print()
+        write_image(iso, d["path"], sha, status)
+    except Exception as e:
+        print(f"\n\n  Error: {e}")
+        sys.exit(1)
+    print("\n\n  ✓ The USB drive is ready. Restart and choose the USB drive in the boot menu"
+          "\n    (F12, F11, F8, F9 or Esc while the PC starts).")
+    print(f"\n  Thanks for using Partition Swapper! It's free. If this tool helped you, please consider"
+          f"\n  donating $3 through our website: {DONATE}\n")
+
+
+# ------------------------------------------------------------------ window version
+def gui(iso_arg):
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+
+    BG, CARD, INK, SOFT, BLUE, OK, WARN, HEAD = "#f3f5f9", "#ffffff", "#0b1220", "#5b6478", "#2563eb", "#15803d", "#9a5b00", "#111827"
+    root = tk.Tk()
+    root.title(APP)
+    root.configure(bg=BG)
+    root.geometry("760x600")
+    root.minsize(640, 540)
+    st = {"busy": False, "iso": iso_arg, "sha": read_sha_file(iso_arg + ".sha256") if iso_arg else None, "asked": False}
+    if not st["iso"]:
+        st["iso"] = find_local_iso()
+        st["sha"] = read_sha_file(st["iso"] + ".sha256") if st["iso"] else None
+    for path in ("/usr/share/partition-swapper/icon-128.png", os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "icon.png")):
+        if os.path.exists(path):
+            try:
+                root.iconphoto(True, tk.PhotoImage(file=path))
+            except tk.TclError:
+                pass
+            break
+
+    style = ttk.Style()
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    style.configure("Treeview", rowheight=26, font=("Sans", 10))
+    style.configure("TProgressbar", thickness=8)
+
+    head = tk.Frame(root, bg=HEAD, padx=20, pady=14)
+    head.pack(fill="x")
+    tk.Label(head, text="Partition Swapper", bg=HEAD, fg="white", font=("Sans", 16, "bold")).pack(anchor="w")
+    tk.Label(head, text="USB Creator for Linux  ·  writes the boot USB", bg=HEAD, fg="#9ca3af", font=("Sans", 10)).pack(anchor="w")
+
+    card = tk.Frame(root, bg=CARD, padx=20, pady=16, highlightthickness=1, highlightbackground="#e3e6ee")
+    card.pack(fill="both", expand=True, padx=16, pady=16)
+
+    def step(n, text):
+        f = tk.Frame(card, bg=CARD)
+        f.pack(fill="x", pady=(8, 4))
+        tk.Label(f, text=f" {n} ", bg=BLUE, fg="white", font=("Sans", 10, "bold")).pack(side="left")
+        tk.Label(f, text="  " + text, bg=CARD, fg=INK, font=("Sans", 12)).pack(side="left")
+        return f
+
+    step(1, "Image")
+    img_lbl = tk.Label(card, bg=CARD, font=("Sans", 10), anchor="w", justify="left")
+    img_lbl.pack(fill="x", padx=34)
+
+    def show_image():
+        if st["iso"]:
+            img_lbl.config(text=f"✓  {os.path.basename(st['iso'])}  ·  {human(os.path.getsize(st['iso']))}", fg=OK)
+        else:
+            img_lbl.config(text="The image (about 600 MB) will be downloaded when you click Create USB.", fg=SOFT)
+    show_image()
+
+    hdr = step(2, "Choose the USB drive")
+    tk.Button(hdr, text="↻ Refresh", relief="flat", bg=CARD, fg=BLUE, bd=0, cursor="hand2",
+              command=lambda: refresh()).pack(side="right")
+    tree = ttk.Treeview(card, columns=("dev", "name", "size"), show="headings", height=5, selectmode="browse")
+    for c, t, w in (("dev", "Device", 110), ("name", "USB drive", 320), ("size", "Size", 90)):
+        tree.heading(c, text=t)
+        tree.column(c, width=w, anchor="w" if c != "size" else "e")
+    tree.pack(fill="x", padx=34, pady=4)
+    tk.Label(card, text="⚠  Everything on the selected USB drive will be erased. Your computer's own disks are never listed.",
+             bg="#fff7e6", fg=WARN, font=("Sans", 9), anchor="w", padx=8, pady=6, wraplength=620, justify="left").pack(fill="x", padx=34, pady=4)
+
+    step(3, "Create")
+    stat = tk.Label(card, text="", bg=CARD, fg=SOFT, font=("Sans", 10), anchor="w")
+    stat.pack(fill="x", padx=34)
+    bar = ttk.Progressbar(card, mode="determinate", maximum=1000)
+    bar.pack(fill="x", padx=34, pady=6)
+
+    btns = tk.Frame(card, bg=CARD)
+    btns.pack(fill="x", side="bottom", pady=(8, 0))
+    close_b = tk.Button(btns, text="Close", relief="solid", bd=1, bg=CARD, padx=14, pady=6, command=lambda: on_close())
+    close_b.pack(side="right")
+    create_b = tk.Button(btns, text="Create USB", relief="flat", bg=BLUE, fg="white", activebackground="#1d4ed8",
+                         activeforeground="white", padx=16, pady=6, command=lambda: create())
+    create_b.pack(side="right", padx=8)
+
+    drives = {}
+
+    def refresh():
+        tree.delete(*tree.get_children())
+        drives.clear()
+        for d in usb_drives():
+            iid = tree.insert("", "end", values=(d["path"], d["name"], human(d["size"])))
+            drives[iid] = d
+        if not drives:
+            stat.config(text="No USB drive found. Plug one in (1 GB or larger) and click Refresh.", fg=SOFT)
+        else:
+            stat.config(text="Select the USB drive, then click Create USB.", fg=SOFT)
+            tree.selection_set(tree.get_children()[0])
+
+    def ui(text, frac):
+        def f():
+            stat.config(text=text, fg=SOFT)
+            if frac is None:
+                if str(bar["mode"]) != "indeterminate":
+                    bar.config(mode="indeterminate"); bar.start(12)
+            else:
+                if str(bar["mode"]) != "determinate":
+                    bar.stop(); bar.config(mode="determinate")
+                bar["value"] = int(frac * 1000)
+        root.after(0, f)
+
+    def set_busy(b):
+        st["busy"] = b
+        state = "disabled" if b else "normal"
+        create_b.config(state=state); close_b.config(state=state)
+
+    def create():
+        sel = tree.selection()
+        if not sel:
+            messagebox.showinfo(APP, "Select a USB drive first.", parent=root)
+            return
+        d = drives[sel[0]]
+        if st["iso"] and os.path.getsize(st["iso"]) > d["size"]:
+            messagebox.showwarning(APP, "That USB drive is too small.", parent=root)
+            return
+        if not messagebox.askyesno("Erase USB drive?",
+                                   f"Erase this USB drive and write Partition Swapper to it?\n\n   {d['path']}  ·  {d['name']}  ·  {human(d['size'])}\n\n"
+                                   f"EVERYTHING on it will be deleted.\n\n{DISCLAIMER}", icon="warning", default="no", parent=root):
+            return
+        set_busy(True)
+
+        def work():
+            try:
+                if not st["iso"]:
+                    st["iso"], st["sha"] = download(cache_dir(), ui)
+                    root.after(0, show_image)
+                write_image(st["iso"], d["path"], st["sha"], ui)
+                root.after(0, done_ok)
+            except Exception as e:
+                root.after(0, lambda e=e: done_err(str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def done_ok():
+        set_busy(False)
+        bar.stop(); bar.config(mode="determinate"); bar["value"] = 1000
+        stat.config(text="✓  The USB drive is ready. Written and verified.", fg=OK)
+        if messagebox.askyesno("The USB drive is ready",
+                               "The USB drive is ready.\n\nRestart now? Leave the USB drive plugged in and choose it in the boot "
+                               "menu (F12, F11, F8, F9 or Esc while the PC starts).\n\nSave your work first.", parent=root):
+            ask_donate()
+            run(["systemctl", "reboot"])
+
+    def done_err(msg):
+        set_busy(False)
+        bar.stop(); bar.config(mode="determinate"); bar["value"] = 0
+        stat.config(text="✗  " + msg, fg="#b91c1c")
+        messagebox.showerror("USB not created", msg + "\n\nYou can try again, or use another USB drive.", parent=root)
+
+    def ask_donate():
+        if st["asked"]:
+            return
+        st["asked"] = True
+        if messagebox.askyesno("Did Partition Swapper help?",
+                               "Thanks for using Partition Swapper!\n\nIt's free. If this tool helped you, please consider "
+                               "donating $3 through our website, appsbyus.store.\n\nOpen the donation page now?", parent=root):
+            open_url(DONATE)
+
+    def on_close():
+        if st["busy"]:
+            messagebox.showwarning(APP, "Please wait until the USB drive is finished.", parent=root)
+            return
+        ask_donate()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    refresh()
+    root.mainloop()
+
+
+def main():
+    args = sys.argv[1:]
+    if "--version" in args:
+        print(f"{APP} {VERSION}")
+        return
+    iso = None
+    if "--iso" in args:
+        i = args.index("--iso")
+        iso = os.path.abspath(args[i + 1]) if i + 1 < len(args) else None
+        if not iso or not os.path.isfile(iso):
+            sys.exit("--iso: file not found")
+    ensure_root()
+    use_cli = "--cli" in args or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    if not use_cli:
+        try:
+            import tkinter  # noqa: F401
+        except ImportError:
+            print("(Install python3-tk for the window version. Continuing in the terminal.)")
+            use_cli = True
+    if not use_cli:
+        try:
+            return gui(iso)
+        except Exception as e:                      # no usable display: fall back to the terminal
+            if "display" not in str(e).lower():
+                raise
+            print("(Couldn't open a window. Continuing in the terminal.)")
+    cli(iso)
+
+
+if __name__ == "__main__":
+    main()
